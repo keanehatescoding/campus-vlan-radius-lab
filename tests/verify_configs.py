@@ -247,8 +247,9 @@ def parse_dockerfile_env(dockerfile_text: str) -> set[str]:
             if cleaned.endswith(chr(92)):
                 cleaned = cleaned[:-1]
             cleaned = cleaned.strip()
-            if cleaned.upper().startswith("ENV"):
-                env_part = cleaned[3:].strip()
+            cleaned_parts = cleaned.split(None, 1)
+            if cleaned_parts and cleaned_parts[0].upper() == "ENV":
+                env_part = cleaned_parts[1].strip() if len(cleaned_parts) > 1 else ""
                 if env_part:
                     tokens = _tokenize_docker_env(env_part)
                     first_token = tokens[0] if tokens else ""
@@ -297,7 +298,8 @@ def parse_dockerfile_env(dockerfile_text: str) -> set[str]:
         if accumulated:
             finalize()
 
-        if stripped.upper().startswith("ENV ") or stripped.upper().startswith("ENV" + chr(9)):
+        stripped_parts = stripped.split(None, 1)
+        if stripped_parts and stripped_parts[0].upper() == "ENV":
             is_env = True
         else:
             is_env = False
