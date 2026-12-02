@@ -16,9 +16,10 @@ import verify_configs as v  # noqa: E402
 def test_verify_configs_passes(capsys) -> None:
     """The full offline consistency check reports zero failures."""
     rc = v.main()
-    # main() prints one line per check; keep pytest output readable.
-    capsys.readouterr()
-    assert rc == 0
+    # main() prints one line per check; keep pytest output readable on success,
+    # but surface the captured output so failed [FAIL] details stay visible.
+    captured = capsys.readouterr()
+    assert rc == 0, captured.out + captured.err
 
 
 if __name__ == "__main__":
