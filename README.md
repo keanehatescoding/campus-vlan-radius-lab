@@ -237,7 +237,7 @@ commands with `docker` in place of `podman`.
 
 | Check | Command | Result |
 |---|---|---|
-| Config consistency | `python3 tests/verify_configs.py` | **415 passed, 0 failed** |
+| Config consistency | `python3 tests/verify_configs.py` (also run by `pytest tests/`) | **440 passed, 0 failed** |
 | Compose syntax | `docker compose -f radius/docker-compose.yml config` | Valid; network `campus-network_server`, macvlan parent `srv-mac`, RADIUS .10, MQTT .20 |
 | Server bridge script | `unshare -rn ./radius/setup-server-bridge.sh` in a throwaway network namespace | Creates `br-srv`, `srv-mac` and `srv-br`; `srv-br` is enslaved to `br-srv` |
 | FreeRADIUS syntax | `freeradius -CX` in `freeradius/freeradius-server:3.2.3` with the repo's `clients.conf` + `users` | **Configuration appears to be OK** |
