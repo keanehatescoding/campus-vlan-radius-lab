@@ -279,6 +279,11 @@ def parse_dockerfile_env(dockerfile_text: str) -> set[str]:
             continue
 
         if stripped.startswith("#"):
+            if continuing:
+                # Docker strips comment lines before joining continuations, so
+                # a comment inside a continued instruction is ignored and the
+                # following line still belongs to that instruction.
+                continue
             finalize()
             continuing = False
             accumulated = ""
