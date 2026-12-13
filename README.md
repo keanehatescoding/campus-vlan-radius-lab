@@ -172,11 +172,11 @@ A running broker does not reload the password file: recreate the container
 rotating it, and expect existing client sessions to stay connected until
 they reconnect - a config reload alone does not disconnect them.
 `tests/verify_configs.py` checks that the RADIUS secret, the staff/student/
-guest passwords and the sensor MACs agree between `secrets.env` and the
-configs they appear in. It does not compare the MQTT broker hash with the
-sensor `MQTT_PASSWORD`, and it does not compare `DEVICE_ENABLE_CODE` with the
-Cisco `enable secret` / `username admin ... secret` values - it only checks
-that an enable secret exists. It does not judge credential strength. The previous lab values remain in git history:
+guest passwords, the sensor MACs and `DEVICE_ENABLE_CODE` agree between
+`secrets.env` and the configs they appear in (including every Cisco
+`enable secret` and `username admin ... secret`). It does not compare the
+MQTT broker hash with the sensor `MQTT_PASSWORD`. It does not judge
+credential strength. The previous lab values remain in git history:
 never reuse a value that was ever committed, and rotate anything that
 was used outside this isolated GNS3 project. For a real deployment,
 supply secrets from a secret manager and keep only `.env.example` in git.
@@ -237,7 +237,7 @@ commands with `docker` in place of `podman`.
 
 | Check | Command | Result |
 |---|---|---|
-| Config consistency | `python3 tests/verify_configs.py` (also run by `pytest tests/`) | **440 passed, 0 failed** |
+| Config consistency | `python3 tests/verify_configs.py` (also run by `pytest tests/`) | **451 passed, 0 failed** |
 | Compose syntax | `docker compose -f radius/docker-compose.yml config` | Valid; network `campus-network_server`, macvlan parent `srv-mac`, RADIUS .10, MQTT .20 |
 | Server bridge script | `unshare -rn ./radius/setup-server-bridge.sh` in a throwaway network namespace | Creates `br-srv`, `srv-mac` and `srv-br`; `srv-br` is enslaved to `br-srv` |
 | FreeRADIUS syntax | `freeradius -CX` in `freeradius/freeradius-server:3.2.3` with the repo's `clients.conf` + `users` | **Configuration appears to be OK** |

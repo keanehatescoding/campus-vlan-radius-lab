@@ -707,6 +707,22 @@ def main() -> int:
         c.check(set(keys.values()) == {secret_env}, "switch RADIUS keys match secrets.env RADIUS_SECRET")
         c.check(secret_env != "", "RADIUS_SECRET is not empty")
 
+    # Likewise, a missing DEVICE_ENABLE_CODE must not silently skip the
+    # comparison with every Cisco enable/admin secret below.
+    enable_code = env.get("DEVICE_ENABLE_CODE")
+    c.check(bool(enable_code), "secrets.env defines DEVICE_ENABLE_CODE")
+    for name, text in cfg.items():
+        enable_match = re.search(r"^enable secret (\S+)$", text, re.M)
+        c.check(
+            enable_match is not None and enable_match.group(1) == enable_code,
+            f"{name}: enable secret matches secrets.env DEVICE_ENABLE_CODE",
+        )
+        admin_match = re.search(r"^username admin\b.*\bsecret (\S+)$", text, re.M)
+        c.check(
+            admin_match is not None and admin_match.group(1) == enable_code,
+            f"{name}: username admin secret matches secrets.env DEVICE_ENABLE_CODE",
+        )
+
     client_secrets = re.findall(r"^\s*secret\s*=\s*(\S+)$", clients_conf, re.M)
     c.check(client_secrets and len(set(client_secrets)) == 1, "clients.conf uses one shared secret")
     if client_secrets and secret_env:
