@@ -712,14 +712,16 @@ def main() -> int:
     enable_code = env.get("DEVICE_ENABLE_CODE")
     c.check(bool(enable_code), "secrets.env defines DEVICE_ENABLE_CODE")
     for name, text in cfg.items():
-        enable_match = re.search(r"^enable secret (\S+)$", text, re.M)
+        # Check every matching directive, so a matching first secret cannot
+        # hide a later duplicate with a different value.
+        enable_secrets = re.findall(r"^enable secret (\S+)$", text, re.M)
         c.check(
-            enable_match is not None and enable_match.group(1) == enable_code,
+            bool(enable_secrets) and all(secret == enable_code for secret in enable_secrets),
             f"{name}: enable secret matches secrets.env DEVICE_ENABLE_CODE",
         )
-        admin_match = re.search(r"^username admin(?:[^\S\n]+\S+)*[^\S\n]+secret (\S+)$", text, re.M)
+        admin_secrets = re.findall(r"^username admin(?:[^\S\n]+\S+)*[^\S\n]+secret (\S+)$", text, re.M)
         c.check(
-            admin_match is not None and admin_match.group(1) == enable_code,
+            bool(admin_secrets) and all(secret == enable_code for secret in admin_secrets),
             f"{name}: username admin secret matches secrets.env DEVICE_ENABLE_CODE",
         )
 
