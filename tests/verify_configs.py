@@ -717,7 +717,7 @@ def main() -> int:
             enable_match is not None and enable_match.group(1) == enable_code,
             f"{name}: enable secret matches secrets.env DEVICE_ENABLE_CODE",
         )
-        admin_match = re.search(r"^username admin\b.*\bsecret (\S+)$", text, re.M)
+        admin_match = re.search(r"^username admin(?:\s+\S+)*\s+secret (\S+)$", text, re.M)
         c.check(
             admin_match is not None and admin_match.group(1) == enable_code,
             f"{name}: username admin secret matches secrets.env DEVICE_ENABLE_CODE",
