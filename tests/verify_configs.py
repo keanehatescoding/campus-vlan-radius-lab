@@ -834,9 +834,24 @@ def main() -> int:
     # Check sensor Dockerfile has required ENV variables
     sensor_dockerfile = read(SENSOR / "Dockerfile")
     sensor_env_vars = parse_dockerfile_env(sensor_dockerfile)
-    c.check("MQTT_BROKER" in sensor_env_vars, "sensor Dockerfile: MQTT_BROKER env var")
-    c.check("MQTT_PORT" in sensor_env_vars, "sensor Dockerfile: MQTT_PORT env var")
-    c.check("PUBLISH_INTERVAL" in sensor_env_vars, "sensor Dockerfile: PUBLISH_INTERVAL env var")
+    for var, label in (
+        ("MQTT_BROKER", "MQTT_BROKER env var"),
+        ("MQTT_PORT", "MQTT_PORT env var"),
+        ("MQTT_USERNAME", "MQTT_USERNAME env var"),
+        ("MQTT_PASSWORD", "MQTT_PASSWORD env var"),
+        ("PUBLISH_INTERVAL", "PUBLISH_INTERVAL env var"),
+        ("SENSOR_DHCP", "SENSOR_DHCP env var"),
+    ):
+        c.check(var in sensor_env_vars, f"sensor Dockerfile: {label}")
+    # The Dockerfile defaults must match the sensor.py fallbacks; the README
+    # warns these must be changed together when rotating the MQTT password.
+    for var in ("MQTT_BROKER", "MQTT_PORT", "MQTT_USERNAME", "MQTT_PASSWORD", "PUBLISH_INTERVAL"):
+        df_match = re.search(rf"(?:^ENV\s+|^\s+){re.escape(var)}=([^\s\\]+)", sensor_dockerfile, re.M)
+        py_match = re.search(rf"""os\.getenv\("{re.escape(var)}",\s*"([^"]+)"\)""", sensor_py)
+        c.check(
+            df_match is not None and py_match is not None and df_match.group(1) == py_match.group(1),
+            f"sensor: Dockerfile {var} default matches sensor.py default",
+        )
     client_dockerfile = read(CLIENTS / "Dockerfile")
     client_env_vars = parse_dockerfile_env(client_dockerfile)
     c.check("WPA_CONF" in client_env_vars, "client Dockerfile: WPA_CONF env var")
