@@ -13,6 +13,10 @@ Exit code 0 = all checks passed.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
 import ipaddress
 import re
 import sys
@@ -174,6 +178,108 @@ def parse_users(path: Path) -> dict[str, str]:
         current = parts[0]
         entries[current] = [parts[1].strip() if len(parts) > 1 else ""]
     return {name: " ".join(parts) for name, parts in entries.items()}
+
+
+def parse_mosquitto_passwd(text: str) -> dict[str, str]:
+    """Return username -> hash string for a Mosquitto password file."""
+    entries: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        user, hashed = line.split(":", 1)
+        entries[user] = hashed
+    return entries
+
+
+# The lab pins eclipse-mosquitto:2.0 (radius/docker-compose.yml). Its
+# password loader drops any $6$/$7$ entry whose salt is not exactly 12 bytes
+# ("Unable to decode password salt ... removing entry") or whose hash is not
+# 64 bytes. mosquitto_passwd 2.1+ writes 64-byte salts, so an entry made with a
+# newer host tool can match the password here and still lock the sensor out.
+MOSQUITTO_SALT_LEN = 12
+MOSQUITTO_HASH_LEN = 64
+# hashlib.pbkdf2_hmac() takes the iteration count as a C int.
+MOSQUITTO_MAX_ITERATIONS = 2**31 - 1
+
+
+def mosquitto_password_matches(hashed: str, password: str) -> bool:
+    """Check a plaintext password against a Mosquitto 2.0 password hash.
+
+    Supports the two formats mosquitto_passwd 2.0 writes:
+      $6$<salt>$<hash>              SHA-512(password || salt)
+      $7$<iterations>$<salt>$<hash> PBKDF2-HMAC-SHA512
+    Salt and hash are base64 and must have the lengths the pinned 2.0 broker
+    loads (12 and 64 bytes). Unknown formats, lengths the broker would drop
+    and out-of-range iteration counts raise ValueError so the caller reports
+    them instead of silently passing.
+    """
+    parts = hashed.split("$")
+    if len(parts) < 2 or parts[0] != "":
+        raise ValueError("not a Mosquitto $6$/$7$ hash")
+    try:
+        if parts[1] == "6" and len(parts) == 4:
+            iterations = None
+            salt_b64, hash_b64 = parts[2], parts[3]
+        elif parts[1] == "7" and len(parts) == 5:
+            iterations = int(parts[2])
+            if not 1 <= iterations <= MOSQUITTO_MAX_ITERATIONS:
+                raise ValueError(f"iteration count {iterations} out of range")
+            salt_b64, hash_b64 = parts[3], parts[4]
+        else:
+            raise ValueError(f"unsupported Mosquitto hash type ${parts[1]}$")
+        salt = base64.b64decode(salt_b64, validate=True)
+        expected = base64.b64decode(hash_b64, validate=True)
+        if len(salt) != MOSQUITTO_SALT_LEN:
+            raise ValueError(
+                f"{len(salt)}-byte salt; the Mosquitto 2.0 broker only loads "
+                f"{MOSQUITTO_SALT_LEN}-byte salts (regenerate with the broker "
+                "image's mosquitto_passwd)"
+            )
+        if len(expected) != MOSQUITTO_HASH_LEN:
+            raise ValueError(
+                f"{len(expected)}-byte hash; the Mosquitto 2.0 broker only "
+                f"loads {MOSQUITTO_HASH_LEN}-byte hashes"
+            )
+        if iterations is None:
+            digest = hashlib.sha512(password.encode("utf-8") + salt).digest()
+        else:
+            digest = hashlib.pbkdf2_hmac(
+                "sha512", password.encode("utf-8"), salt, iterations, len(expected)
+            )
+    except (binascii.Error, ValueError, OverflowError) as exc:
+        raise ValueError(f"malformed Mosquitto hash: {exc}") from exc
+    return hmac.compare_digest(digest, expected)
+
+
+def parse_supplicant_networks(text: str) -> list[dict[str, str]]:
+    """Return the active key=value assignments of each network={} block.
+
+    Commented-out lines are ignored, and a key assigned twice keeps its last
+    value, as wpa_supplicant does. Quoted values are returned without quotes.
+    """
+    networks: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if current is None:
+            if re.fullmatch(r"network\s*=\s*\{", line):
+                current = {}
+            continue
+        if line == "}":
+            networks.append(current)
+            current = None
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] == '"':
+            value = value[1:-1]
+        current[key.strip()] = value
+    return networks
 
 
 def _tokenize_docker_env(env_part: str) -> list[str]:
@@ -339,6 +445,7 @@ def main() -> int:
         RADIUS / "users",
         RADIUS / "secrets.env",
         RADIUS / "mosquitto.conf",
+        RADIUS / "mosquitto_passwd",
         RADIUS / "setup-server-bridge.sh",
         SENSOR / "Dockerfile",
         SENSOR / "sensor.py",
@@ -347,6 +454,7 @@ def main() -> int:
         CLIENTS / "Dockerfile",
         CLIENTS / "entrypoint.sh",
         CLIENTS / "udhcpc.script",
+        CLIENTS / "wpa_supplicant-wrongpass.conf",
     ]
     for path in required:
         c.check(path.exists(), f"required file exists: {path.relative_to(ROOT)}")
@@ -777,6 +885,29 @@ def main() -> int:
         c.check("eap=MD5" in text, f"supplicant {name}: EAP-MD5 selected (no certificates needed)")
         c.check("ca_cert" not in text, f"supplicant {name}: no CA certificate required")
 
+    # T09 depends on the wrong-password profile naming a real user whose
+    # password does NOT match; otherwise the "reject -> guest VLAN 30" test
+    # either authenticates normally or fails for the wrong reason.
+    # All checks run on the profile's single network block, using only its
+    # active assignments: a second block or a commented-out line must not be
+    # able to supply a field the block wpa_supplicant uses is missing.
+    wrong_networks = parse_supplicant_networks(
+        read(CLIENTS / "wpa_supplicant-wrongpass.conf"))
+    c.check(len(wrong_networks) == 1,
+            f"supplicant wrongpass: exactly one network block (found {len(wrong_networks)})")
+    wrong_net = wrong_networks[0] if len(wrong_networks) == 1 else {}
+    wrong_user = wrong_net.get("identity")
+    wrong_password = wrong_net.get("password")
+    real_key = EXPECTED_USERS.get(wrong_user, (None, None))[1] if wrong_user else None
+    c.check(real_key is not None,
+            f"supplicant wrongpass: identity {wrong_user!r} is a known 802.1X user")
+    c.check(bool(wrong_password), "supplicant wrongpass: a password is configured")
+    if real_key and wrong_password:
+        c.check(wrong_password != env.get(real_key),
+                f"supplicant wrongpass: password differs from {wrong_user}'s real password")
+    c.check(wrong_net.get("key_mgmt") == "IEEE8021X" and wrong_net.get("eap") == "MD5",
+            "supplicant wrongpass: same IEEE8021X/EAP-MD5 method as the real profiles")
+
     # ------------------------------------------------------------------
     # Docker server segment and sensor
     # ------------------------------------------------------------------
@@ -852,6 +983,26 @@ def main() -> int:
             df_match is not None and py_match is not None and df_match.group(1) == py_match.group(1),
             f"sensor: Dockerfile {var} default matches sensor.py default",
         )
+    # The broker hash must accept the credentials the sensor actually sends,
+    # otherwise T16 fails with "not authorised" after a one-sided rotation.
+    sensor_defaults = {}
+    for var in ("MQTT_USERNAME", "MQTT_PASSWORD"):
+        match = re.search(rf"(?:^ENV\s+|^\s+){re.escape(var)}=([^\s\\]+)", sensor_dockerfile, re.M)
+        sensor_defaults[var] = match.group(1) if match else None
+    broker_users = parse_mosquitto_passwd(read(RADIUS / "mosquitto_passwd"))
+    mqtt_user = sensor_defaults["MQTT_USERNAME"]
+    mqtt_password = sensor_defaults["MQTT_PASSWORD"]
+    c.check(mqtt_user is not None and mqtt_user in broker_users,
+            f"mosquitto_passwd: has an entry for sensor MQTT_USERNAME {mqtt_user!r}")
+    if mqtt_user in broker_users and mqtt_password is not None:
+        try:
+            matches = mosquitto_password_matches(broker_users[mqtt_user], mqtt_password)
+            detail = ""
+        except ValueError as exc:
+            matches = False
+            detail = f" ({exc})"
+        c.check(matches,
+                f"mosquitto_passwd: {mqtt_user} hash accepts the sensor Dockerfile MQTT_PASSWORD{detail}")
     client_dockerfile = read(CLIENTS / "Dockerfile")
     client_env_vars = parse_dockerfile_env(client_dockerfile)
     c.check("WPA_CONF" in client_env_vars, "client Dockerfile: WPA_CONF env var")

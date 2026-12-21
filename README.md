@@ -29,12 +29,14 @@ for the results and the one platform gap (MAB on IOSvL2).
 3. **GNS3 2.2.x** with a local Linux server (or a GNS3 VM with Docker).
 4. **Docker Engine + Compose v2** on the GNS3 server host, for FreeRADIUS,
    Mosquitto and the endpoint images.
-5. **`mosquitto_passwd`** (from the `mosquitto` package) on the host for the
-   MQTT rotation step below. Without a host install, use the broker image
-   instead, interactively so the password never appears in arguments:
+5. **`mosquitto_passwd` from the broker image** for the MQTT rotation step
+   below. Run it interactively so the password never appears in arguments:
    `docker run --rm -it --entrypoint mosquitto_passwd -v "$PWD/radius:/mosquitto/config" eclipse-mosquitto:2.0 -c /mosquitto/config/mosquitto_passwd campus_lab`
    (`--entrypoint` avoids the image's default entrypoint, which recursively
    chowns `/mosquitto` and would take ownership of the mounted `radius` dir).
+   Don't use a host `mosquitto_passwd` from Mosquitto 2.1 or later: it writes
+   64-byte salts, and the pinned 2.0 broker drops such an entry at startup
+   ("Unable to decode password salt"), so the sensor is refused.
 
 The Cisco images are **not** included and cannot be redistributed here. No
 image filenames are assumed: use whatever IOSv/IOSvL2 images you are licensed
@@ -161,7 +163,7 @@ using the lab outside an isolated GNS3 project, change:
 | `DEVICE_ENABLE_CODE` | `radius/secrets.env`, `enable secret` and `username admin ... secret` in all five Cisco configs |
 | Staff/student/guest passwords | `radius/secrets.env`, `radius/users`, `endpoints/client/wpa_supplicant-*.conf` |
 | Sensor MACs | `radius/secrets.env`, `radius/users`, GNS3 Docker node MAC / `SENSOR_MAC` |
-| MQTT broker password | `radius/mosquitto_passwd` (regenerate interactively with `mosquitto_passwd radius/mosquitto_passwd campus_lab` so the password never appears in shell history or process arguments), `endpoints/sensor/Dockerfile` (`MQTT_PASSWORD`), the `MQTT_PASSWORD` default in `endpoints/sensor/sensor.py`, and the sensor's GNS3 environment |
+| MQTT broker password | `radius/mosquitto_passwd` (regenerate interactively with the broker image's `mosquitto_passwd`, as in prerequisite 5, so the password never appears in shell history or process arguments and the entry has the 12-byte salt the 2.0 broker loads), `endpoints/sensor/Dockerfile` (`MQTT_PASSWORD`), the `MQTT_PASSWORD` default in `endpoints/sensor/sensor.py`, and the sensor's GNS3 environment |
 
 All checked-in credentials are obvious `LAB-*-CHANGE-ME` placeholders,
 including the MQTT broker password (`radius/mosquitto_passwd`).
@@ -174,8 +176,12 @@ they reconnect - a config reload alone does not disconnect them.
 `tests/verify_configs.py` checks that the RADIUS secret, the staff/student/
 guest passwords, the sensor MACs and `DEVICE_ENABLE_CODE` agree between
 `secrets.env` and the configs they appear in (including every Cisco
-`enable secret` and `username admin ... secret`). It does not compare the
-MQTT broker hash with the sensor `MQTT_PASSWORD`. It does not judge
+`enable secret` and `username admin ... secret`). It also checks that the
+`radius/mosquitto_passwd` hash for the sensor's `MQTT_USERNAME` accepts the
+sensor Dockerfile `MQTT_PASSWORD` (`$6$` and `$7$` formats) and has the
+salt and hash lengths the pinned Mosquitto 2.0 broker loads, and that
+`wpa_supplicant-wrongpass.conf` is a single active IEEE8021X/EAP-MD5 network
+block holding a wrong password for a known user, so T09 tests the reject path. It does not judge
 credential strength. The previous lab values remain in git history:
 never reuse a value that was ever committed, and rotate anything that
 was used outside this isolated GNS3 project. For a real deployment,
@@ -237,7 +243,7 @@ commands with `docker` in place of `podman`.
 
 | Check | Command | Result |
 |---|---|---|
-| Config consistency | `python3 tests/verify_configs.py` (also run by `pytest tests/`) | **451 passed, 0 failed** |
+| Config consistency | `python3 tests/verify_configs.py` (also run by `pytest tests/`) | **468 passed, 0 failed** |
 | Compose syntax | `docker compose -f radius/docker-compose.yml config` | Valid; network `campus-network_server`, macvlan parent `srv-mac`, RADIUS .10, MQTT .20 |
 | Server bridge script | `unshare -rn ./radius/setup-server-bridge.sh` in a throwaway network namespace | Creates `br-srv`, `srv-mac` and `srv-br`; `srv-br` is enslaved to `br-srv` |
 | FreeRADIUS syntax | `freeradius -CX` in `freeradius/freeradius-server:3.2.3` with the repo's `clients.conf` + `users` | **Configuration appears to be OK** |
