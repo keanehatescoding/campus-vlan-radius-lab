@@ -13,6 +13,10 @@ Exit code 0 = all checks passed.
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import hmac
 import ipaddress
 import re
 import sys
@@ -174,6 +178,49 @@ def parse_users(path: Path) -> dict[str, str]:
         current = parts[0]
         entries[current] = [parts[1].strip() if len(parts) > 1 else ""]
     return {name: " ".join(parts) for name, parts in entries.items()}
+
+
+def parse_mosquitto_passwd(text: str) -> dict[str, str]:
+    """Return username -> hash string for a Mosquitto password file."""
+    entries: dict[str, str] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        user, hashed = line.split(":", 1)
+        entries[user] = hashed
+    return entries
+
+
+def mosquitto_password_matches(hashed: str, password: str) -> bool:
+    """Check a plaintext password against a Mosquitto 2.0 password hash.
+
+    Supports the two formats mosquitto_passwd 2.0 writes:
+      $6$<salt>$<hash>              SHA-512(password || salt)
+      $7$<iterations>$<salt>$<hash> PBKDF2-HMAC-SHA512
+    Salt and hash are base64. Unknown formats raise ValueError so the caller
+    reports them instead of silently passing.
+    """
+    parts = hashed.split("$")
+    if len(parts) < 2 or parts[0] != "":
+        raise ValueError("not a Mosquitto $6$/$7$ hash")
+    try:
+        if parts[1] == "6" and len(parts) == 4:
+            salt = base64.b64decode(parts[2], validate=True)
+            expected = base64.b64decode(parts[3], validate=True)
+            digest = hashlib.sha512(password.encode("utf-8") + salt).digest()
+        elif parts[1] == "7" and len(parts) == 5:
+            iterations = int(parts[2])
+            salt = base64.b64decode(parts[3], validate=True)
+            expected = base64.b64decode(parts[4], validate=True)
+            digest = hashlib.pbkdf2_hmac(
+                "sha512", password.encode("utf-8"), salt, iterations, len(expected)
+            )
+        else:
+            raise ValueError(f"unsupported Mosquitto hash type ${parts[1]}$")
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"malformed Mosquitto hash: {exc}") from exc
+    return hmac.compare_digest(digest, expected)
 
 
 def _tokenize_docker_env(env_part: str) -> list[str]:
@@ -339,6 +386,7 @@ def main() -> int:
         RADIUS / "users",
         RADIUS / "secrets.env",
         RADIUS / "mosquitto.conf",
+        RADIUS / "mosquitto_passwd",
         RADIUS / "setup-server-bridge.sh",
         SENSOR / "Dockerfile",
         SENSOR / "sensor.py",
@@ -347,6 +395,7 @@ def main() -> int:
         CLIENTS / "Dockerfile",
         CLIENTS / "entrypoint.sh",
         CLIENTS / "udhcpc.script",
+        CLIENTS / "wpa_supplicant-wrongpass.conf",
     ]
     for path in required:
         c.check(path.exists(), f"required file exists: {path.relative_to(ROOT)}")
@@ -777,6 +826,24 @@ def main() -> int:
         c.check("eap=MD5" in text, f"supplicant {name}: EAP-MD5 selected (no certificates needed)")
         c.check("ca_cert" not in text, f"supplicant {name}: no CA certificate required")
 
+    # T09 depends on the wrong-password profile naming a real user whose
+    # password does NOT match; otherwise the "reject -> guest VLAN 30" test
+    # either authenticates normally or fails for the wrong reason.
+    wrong_text = read(CLIENTS / "wpa_supplicant-wrongpass.conf")
+    wrong_identity = re.search(r'^\s*identity="([^"]*)"', wrong_text, re.M)
+    wrong_password = re.search(r'^\s*password="([^"]*)"', wrong_text, re.M)
+    wrong_user = wrong_identity.group(1) if wrong_identity else None
+    real_key = EXPECTED_USERS.get(wrong_user, (None, None))[1] if wrong_user else None
+    c.check(real_key is not None,
+            f"supplicant wrongpass: identity {wrong_user!r} is a known 802.1X user")
+    c.check(wrong_password is not None and wrong_password.group(1) != "",
+            "supplicant wrongpass: a password is configured")
+    if real_key and wrong_password:
+        c.check(wrong_password.group(1) != env.get(real_key),
+                f"supplicant wrongpass: password differs from {wrong_user}'s real password")
+    c.check("key_mgmt=IEEE8021X" in wrong_text and "eap=MD5" in wrong_text,
+            "supplicant wrongpass: same IEEE8021X/EAP-MD5 method as the real profiles")
+
     # ------------------------------------------------------------------
     # Docker server segment and sensor
     # ------------------------------------------------------------------
@@ -852,6 +919,26 @@ def main() -> int:
             df_match is not None and py_match is not None and df_match.group(1) == py_match.group(1),
             f"sensor: Dockerfile {var} default matches sensor.py default",
         )
+    # The broker hash must accept the credentials the sensor actually sends,
+    # otherwise T16 fails with "not authorised" after a one-sided rotation.
+    sensor_defaults = {}
+    for var in ("MQTT_USERNAME", "MQTT_PASSWORD"):
+        match = re.search(rf"(?:^ENV\s+|^\s+){re.escape(var)}=([^\s\\]+)", sensor_dockerfile, re.M)
+        sensor_defaults[var] = match.group(1) if match else None
+    broker_users = parse_mosquitto_passwd(read(RADIUS / "mosquitto_passwd"))
+    mqtt_user = sensor_defaults["MQTT_USERNAME"]
+    mqtt_password = sensor_defaults["MQTT_PASSWORD"]
+    c.check(mqtt_user is not None and mqtt_user in broker_users,
+            f"mosquitto_passwd: has an entry for sensor MQTT_USERNAME {mqtt_user!r}")
+    if mqtt_user in broker_users and mqtt_password is not None:
+        try:
+            matches = mosquitto_password_matches(broker_users[mqtt_user], mqtt_password)
+            detail = ""
+        except ValueError as exc:
+            matches = False
+            detail = f" ({exc})"
+        c.check(matches,
+                f"mosquitto_passwd: {mqtt_user} hash accepts the sensor Dockerfile MQTT_PASSWORD{detail}")
     client_dockerfile = read(CLIENTS / "Dockerfile")
     client_env_vars = parse_dockerfile_env(client_dockerfile)
     c.check("WPA_CONF" in client_env_vars, "client Dockerfile: WPA_CONF env var")
