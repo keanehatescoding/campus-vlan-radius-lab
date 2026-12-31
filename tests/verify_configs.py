@@ -534,10 +534,16 @@ def main() -> int:
             )
         if vlan in (10, 20, 30, 40):
             c.check("ip nat inside" in block, f"R1 {iface}: NAT inside")
+            c.check("ip nat outside" not in block, f"R1 {iface}: not NAT outside")
+        if vlan == 99:
+            c.check("ip nat inside" not in block, f"R1 {iface}: MGMT is not NAT inside")
+            c.check("ip nat outside" not in block, f"R1 {iface}: MGMT is not NAT outside")
         if iface == "GigabitEthernet0/2":
             c.check("ip nat outside" in block, f"R1 {iface}: NAT outside")
+            c.check("ip nat inside" not in block, f"R1 {iface}: WAN interface is not NAT inside")
         if iface == "GigabitEthernet0/1":
             c.check("ip nat inside" not in block, "R1 server interface is not NATed")
+            c.check("ip nat outside" not in block, "R1 server interface is not NAT outside")
 
     c.check("ip route 0.0.0.0 0.0.0.0 10.0.0.2" in cfg["R1"], "R1: default route via R2")
     c.check(
