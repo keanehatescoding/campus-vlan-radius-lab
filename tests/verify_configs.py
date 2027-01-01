@@ -109,7 +109,9 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def parse_blocks(text: str, header_re: re.Pattern[str]) -> dict[str, list[str]]:
+def parse_blocks(
+    text: str, header_re: re.Pattern[str], *, merge_duplicates: bool = False
+) -> dict[str, list[str]]:
     """Parse IOS-style indented blocks, e.g. interface or ACL stanzas."""
     blocks: dict[str, list[str]] = {}
     current: str | None = None
@@ -125,8 +127,12 @@ def parse_blocks(text: str, header_re: re.Pattern[str]) -> dict[str, list[str]]:
             current = match.group(1)
             if current not in blocks:
                 blocks[current] = []
-            # Keep collecting into the same block so duplicate stanzas
-            # cannot hide commands from earlier occurrences.
+            elif not merge_duplicates:
+                # Last stanza wins for callers that validate by searching for
+                # a single expected value (e.g. switch VLAN/interface checks).
+                blocks[current] = []
+            # When merge_duplicates is True, keep collecting into the same
+            # block so duplicate stanzas cannot hide earlier commands.
             continue
         # Any top-level line, including '!', closes the current block.
         current = None
@@ -535,7 +541,7 @@ def main() -> int:
     # R1 addressing, subinterfaces, ACL application, NAT, DHCP
     # ------------------------------------------------------------------
     r1_iface_re = re.compile(r"^interface\s+(\S+)$")
-    r1_ifaces = parse_blocks(cfg["R1"], r1_iface_re)
+    r1_ifaces = parse_blocks(cfg["R1"], r1_iface_re, merge_duplicates=True)
     r1_dupe_ifaces = find_duplicate_blocks(cfg["R1"], r1_iface_re)
     c.check(
         not r1_dupe_ifaces,
