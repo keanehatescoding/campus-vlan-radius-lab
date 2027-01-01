@@ -109,7 +109,9 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def parse_blocks(text: str, header_re: re.Pattern[str]) -> dict[str, list[str]]:
+def parse_blocks(
+    text: str, header_re: re.Pattern[str], *, merge_duplicates: bool = False
+) -> dict[str, list[str]]:
     """Parse IOS-style indented blocks, e.g. interface or ACL stanzas."""
     blocks: dict[str, list[str]] = {}
     current: str | None = None
@@ -123,15 +125,46 @@ def parse_blocks(text: str, header_re: re.Pattern[str]) -> dict[str, list[str]]:
         match = header_re.match(raw)
         if match:
             current = match.group(1)
-            blocks[current] = []
+            if current not in blocks:
+                blocks[current] = []
+            elif not merge_duplicates:
+                # Last stanza wins for callers that validate by searching for
+                # a single expected value (e.g. switch VLAN/interface checks).
+                blocks[current] = []
+            # When merge_duplicates is True, keep collecting into the same
+            # block so duplicate stanzas cannot hide earlier commands.
             continue
         # Any top-level line, including '!', closes the current block.
         current = None
     return blocks
 
 
+def find_duplicate_blocks(text: str, header_re: re.Pattern[str]) -> list[str]:
+    """Return block names that appear more than once as top-level headers."""
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for raw in text.splitlines():
+        if not raw.strip() or raw[0].isspace():
+            continue
+        match = header_re.match(raw)
+        if not match:
+            continue
+        name = match.group(1)
+        if name in seen:
+            duplicates.append(name)
+        else:
+            seen.add(name)
+    return duplicates
+
+
 def block_text(blocks: dict[str, list[str]], name: str) -> str:
     return "\n".join(blocks.get(name, []))
+
+
+def has_command(lines: list[str], *tokens: str) -> bool:
+    """Match a complete IOS command line, allowing whitespace between tokens."""
+    pattern = re.compile(r"^" + r"\s+".join(re.escape(token) for token in tokens) + r"$")
+    return any(pattern.match(line) for line in lines)
 
 
 def parse_vlan_list(value: str) -> set[int]:
@@ -507,7 +540,13 @@ def main() -> int:
     # ------------------------------------------------------------------
     # R1 addressing, subinterfaces, ACL application, NAT, DHCP
     # ------------------------------------------------------------------
-    r1_ifaces = parse_blocks(cfg["R1"], re.compile(r"^interface\s+(\S+)$"))
+    r1_iface_re = re.compile(r"^interface\s+(\S+)$")
+    r1_ifaces = parse_blocks(cfg["R1"], r1_iface_re, merge_duplicates=True)
+    r1_dupe_ifaces = find_duplicate_blocks(cfg["R1"], r1_iface_re)
+    c.check(
+        not r1_dupe_ifaces,
+        f"R1: no duplicate interface stanzas (found {sorted(set(r1_dupe_ifaces)) or 'none'})",
+    )
     expected_r1 = {
         "GigabitEthernet0/0.10": ("192.168.10.1", "255.255.255.0", 10, "STAFF_IN"),
         "GigabitEthernet0/0.20": ("192.168.20.1", "255.255.255.0", 20, "STUDENT_IN"),
@@ -518,6 +557,7 @@ def main() -> int:
         "GigabitEthernet0/2": ("10.0.0.1", "255.255.255.252", None, None),
     }
     for iface, (ip, mask, vlan, acl) in expected_r1.items():
+        lines = r1_ifaces.get(iface, [])
         block = block_text(r1_ifaces, iface)
         c.check(
             re.search(rf"^ip address {re.escape(ip)} {re.escape(mask)}$", block, re.M) is not None,
@@ -533,11 +573,17 @@ def main() -> int:
                 f"R1 {iface}: {acl} applied inbound",
             )
         if vlan in (10, 20, 30, 40):
-            c.check("ip nat inside" in block, f"R1 {iface}: NAT inside")
+            c.check(has_command(lines, "ip", "nat", "inside"), f"R1 {iface}: NAT inside")
+            c.check(not has_command(lines, "ip", "nat", "outside"), f"R1 {iface}: not NAT outside")
+        if vlan == 99:
+            c.check(not has_command(lines, "ip", "nat", "inside"), f"R1 {iface}: MGMT is not NAT inside")
+            c.check(not has_command(lines, "ip", "nat", "outside"), f"R1 {iface}: MGMT is not NAT outside")
         if iface == "GigabitEthernet0/2":
-            c.check("ip nat outside" in block, f"R1 {iface}: NAT outside")
+            c.check(has_command(lines, "ip", "nat", "outside"), f"R1 {iface}: NAT outside")
+            c.check(not has_command(lines, "ip", "nat", "inside"), f"R1 {iface}: WAN interface is not NAT inside")
         if iface == "GigabitEthernet0/1":
-            c.check("ip nat inside" not in block, "R1 server interface is not NATed")
+            c.check(not has_command(lines, "ip", "nat", "inside"), "R1 server interface is not NATed")
+            c.check(not has_command(lines, "ip", "nat", "outside"), "R1 server interface is not NAT outside")
 
     c.check("ip route 0.0.0.0 0.0.0.0 10.0.0.2" in cfg["R1"], "R1: default route via R2")
     c.check(
