@@ -221,7 +221,8 @@ def parse_mosquitto_passwd(text: str) -> dict[str, str]:
         if not line or line.startswith("#") or ":" not in line:
             continue
         user, hashed = line.split(":", 1)
-        entries[user] = hashed
+        # The broker trims both fields before loading them.
+        entries[user.strip()] = hashed.strip()
     return entries
 
 
@@ -255,6 +256,10 @@ def mosquitto_password_matches(hashed: str, password: str) -> bool:
             iterations = None
             salt_b64, hash_b64 = parts[2], parts[3]
         elif parts[1] == "7" and len(parts) == 5:
+            # The broker reads this with atoi(), which stops at the first
+            # non-digit; int() would accept "1_01" as 101.
+            if not re.fullmatch(r"[0-9]+", parts[2]):
+                raise ValueError(f"iteration count {parts[2]!r} is not a decimal number")
             iterations = int(parts[2])
             if not 1 <= iterations <= MOSQUITTO_MAX_ITERATIONS:
                 raise ValueError(f"iteration count {iterations} out of range")
@@ -291,7 +296,9 @@ def parse_supplicant_networks(text: str) -> list[dict[str, str]]:
     Comments are removed and a key assigned twice keeps its last value, as
     wpa_supplicant does. Values keep their quotes, because the quoting decides
     how wpa_supplicant decodes them (see plain_quoted_string). A block still
-    open at end of input is included so that it is counted.
+    open at end of input is included so that it is counted. wpa_supplicant
+    only accepts the exact header "network={" and fails to parse the file on a
+    spaced one, so that is returned as an extra, empty block to fail the checks.
     """
     networks: list[dict[str, str]] = []
     current: dict[str, str] | None = None
@@ -306,8 +313,10 @@ def parse_supplicant_networks(text: str) -> list[dict[str, str]]:
         if not line:
             continue
         if current is None:
-            if re.fullmatch(r"network\s*=\s*\{", line):
+            if line == "network={":
                 current = {}
+            elif re.fullmatch(r"network\s*=\s*\{", line):
+                networks.append({})
             continue
         if line == "}":
             networks.append(current)
@@ -972,6 +981,9 @@ def main() -> int:
                 f"supplicant wrongpass: password differs from {wrong_user}'s real password")
     c.check(wrong_net.get("key_mgmt") == "IEEE8021X" and wrong_net.get("eap") == "MD5",
             "supplicant wrongpass: same IEEE8021X/EAP-MD5 method as the real profiles")
+    # A disabled network is never tried, so T09 would send no password at all.
+    c.check(wrong_net.get("disabled", "0") == "0",
+            "supplicant wrongpass: network block is not disabled")
 
     # ------------------------------------------------------------------
     # Docker server segment and sensor

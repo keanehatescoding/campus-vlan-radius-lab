@@ -64,6 +64,8 @@ def test_wrong_password_does_not_match(hashed: str) -> None:
         f"$7$2147483648${_SALT12}${_HASH64}",
         f"$7$0${_SALT12}${_HASH64}",
         f"$7$-5${_SALT12}${_HASH64}",
+        # int() reads this as 101, the broker's atoi() as 1.
+        f"$7$1_01${_SALT12}${_HASH64}",
     ],
 )
 def test_unsupported_or_malformed_hash_raises(hashed: str) -> None:
@@ -124,3 +126,31 @@ def test_parse_supplicant_networks_counts_unclosed_trailing_block() -> None:
 def test_supplicant_password_decoding(line: str, expected: str | None) -> None:
     (net,) = v.parse_supplicant_networks(f"network={{\n    {line}\n}}\n")
     assert v.plain_quoted_string(net["password"]) == expected
+
+
+def test_parse_mosquitto_passwd_trims_both_fields() -> None:
+    assert v.parse_mosquitto_passwd("alice : $6$c$d \n") == {"alice": "$6$c$d"}
+
+
+@pytest.mark.parametrize("prefix", ["", "network={\n    eap=MD5\n}\n"])
+def test_parse_supplicant_networks_rejects_spaced_header(prefix: str) -> None:
+    nets = v.parse_supplicant_networks(prefix + "network = {\n    eap=MD5\n}\n")
+    assert nets == ([{"eap": "MD5"}] if prefix else []) + [{}]
+
+
+@pytest.mark.parametrize(("value", "rc"), [("0", 0), ("1", 1)])
+def test_verifier_rejects_disabled_wrongpass_network(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str, rc: int
+) -> None:
+    real_read = v.read
+
+    def read(path: Path) -> str:
+        text = real_read(path)
+        if path.name == "wpa_supplicant-wrongpass.conf":
+            text = text.replace("network={", f"network={{\n    disabled={value}")
+        return text
+
+    monkeypatch.setattr(v, "read", read)
+    assert v.main() == rc
+    status = "FAIL" if rc else "PASS"
+    assert f"[{status}] supplicant wrongpass: network block is not disabled" in capsys.readouterr().out
