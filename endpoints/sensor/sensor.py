@@ -62,6 +62,15 @@ def make_reading():
     }
 
 
+def _on_connect(_client, _userdata, _flags, reason_code, _properties):
+    # A refused CONNACK (e.g. "Not authorized" after a one-sided MQTT password
+    # rotation) is otherwise invisible: connect() only opens the TCP socket.
+    if reason_code.is_failure:
+        print(f"[{SENSOR_ID}] broker refused connection: {reason_code}", flush=True)
+    else:
+        print(f"[{SENSOR_ID}] connected to {BROKER}:{PORT}", flush=True)
+
+
 def connect_with_retry():
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
@@ -69,6 +78,7 @@ def connect_with_retry():
         clean_session=True,
     )
     client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    client.on_connect = _on_connect
     client.reconnect_delay_set(min_delay=1, max_delay=30)
     while not _stop:
         try:
@@ -101,17 +111,21 @@ def main():
             payload = make_reading()
             body = json.dumps(payload, separators=(",", ":"))
             result = client.publish(TOPIC, body, qos=1)
+            # wait_for_publish() returns silently on timeout with rc still
+            # MQTT_ERR_SUCCESS, so only is_published() (PUBACK received)
+            # proves the broker accepted the reading.
             try:
                 result.wait_for_publish(timeout=5)
-            except RuntimeError:
-                pass
+                published = result.is_published()
+            except (RuntimeError, ValueError):
+                published = False
 
-            if result.rc == mqtt.MQTT_ERR_SUCCESS:
+            if published:
                 print(f"[{SENSOR_ID}] published {body}", flush=True)
             else:
                 print(
-                    f"[{SENSOR_ID}] publish failed rc={result.rc}; "
-                    "will keep trying",
+                    f"[{SENSOR_ID}] publish not acknowledged "
+                    f"(rc={result.rc}); will keep trying",
                     flush=True,
                 )
 
