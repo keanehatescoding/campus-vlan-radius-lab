@@ -91,7 +91,7 @@ def test_parse_supplicant_networks_uses_active_lines_per_block() -> None:
         "}\n"
     )
     assert v.parse_supplicant_networks(text) == [
-        {"key_mgmt": "NONE", "identity": "staff1", "password": "wrong"},
+        {"key_mgmt": "NONE", "identity": '"staff1"', "password": '"wrong"'},
         {"key_mgmt": "IEEE8021X", "eap": "MD5"},
     ]
 
@@ -102,4 +102,25 @@ def test_shipped_wrongpass_profile_is_one_8021x_md5_block() -> None:
     )
     assert len(nets) == 1
     assert nets[0]["key_mgmt"] == "IEEE8021X" and nets[0]["eap"] == "MD5"
-    assert nets[0]["identity"] == "staff1"
+    assert v.plain_quoted_string(nets[0]["identity"]) == "staff1"
+
+
+def test_parse_supplicant_networks_counts_unclosed_trailing_block() -> None:
+    text = "network={\n    eap=MD5\n}\nnetwork={\n    eap=TLS\n"
+    assert v.parse_supplicant_networks(text) == [{"eap": "MD5"}, {"eap": "TLS"}]
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ('password="real" # note', "real"),
+        ('password="pa#ss"', "pa#ss"),
+        ('password="pa#ss" # note', "pa#ss"),
+        # Encoded forms of "real" must not be compared as literal text.
+        ('password=P"real"', None),
+        ("password=7265616c", None),
+    ],
+)
+def test_supplicant_password_decoding(line: str, expected: str | None) -> None:
+    (net,) = v.parse_supplicant_networks(f"network={{\n    {line}\n}}\n")
+    assert v.plain_quoted_string(net["password"]) == expected

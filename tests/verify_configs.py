@@ -288,14 +288,22 @@ def mosquitto_password_matches(hashed: str, password: str) -> bool:
 def parse_supplicant_networks(text: str) -> list[dict[str, str]]:
     """Return the active key=value assignments of each network={} block.
 
-    Commented-out lines are ignored, and a key assigned twice keeps its last
-    value, as wpa_supplicant does. Quoted values are returned without quotes.
+    Comments are removed and a key assigned twice keeps its last value, as
+    wpa_supplicant does. Values keep their quotes, because the quoting decides
+    how wpa_supplicant decodes them (see plain_quoted_string). A block still
+    open at end of input is included so that it is counted.
     """
     networks: list[dict[str, str]] = []
     current: dict[str, str] | None = None
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
+        # As in wpa_supplicant, "#" starts a comment unless it is inside the
+        # span from the first to the last double quote on the line.
+        first, last = line.find('"'), line.rfind('"')
+        comment = line.find("#", last if last > first else 0)
+        if comment != -1:
+            line = line[:comment].rstrip()
+        if not line:
             continue
         if current is None:
             if re.fullmatch(r"network\s*=\s*\{", line):
@@ -308,11 +316,22 @@ def parse_supplicant_networks(text: str) -> list[dict[str, str]]:
         key, sep, value = line.partition("=")
         if not sep:
             continue
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] == '"':
-            value = value[1:-1]
-        current[key.strip()] = value
+        current[key.strip()] = value.strip()
+    if current is not None:
+        networks.append(current)
     return networks
+
+
+def plain_quoted_string(value: str) -> str | None:
+    """Return the text of a "..." value, or None for any other form.
+
+    wpa_supplicant also decodes P"..." and hex strings (and hash: for
+    passwords). Those are rejected rather than compared still encoded, which
+    would let an encoding of the real password pass as a different one.
+    """
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return value[1:-1]
+    return None
 
 
 def _tokenize_docker_env(env_part: str) -> list[str]:
@@ -942,12 +961,12 @@ def main() -> int:
     c.check(len(wrong_networks) == 1,
             f"supplicant wrongpass: exactly one network block (found {len(wrong_networks)})")
     wrong_net = wrong_networks[0] if len(wrong_networks) == 1 else {}
-    wrong_user = wrong_net.get("identity")
-    wrong_password = wrong_net.get("password")
+    wrong_user = plain_quoted_string(wrong_net.get("identity", ""))
+    wrong_password = plain_quoted_string(wrong_net.get("password", ""))
     real_key = EXPECTED_USERS.get(wrong_user, (None, None))[1] if wrong_user else None
     c.check(real_key is not None,
             f"supplicant wrongpass: identity {wrong_user!r} is a known 802.1X user")
-    c.check(bool(wrong_password), "supplicant wrongpass: a password is configured")
+    c.check(bool(wrong_password), "supplicant wrongpass: a plain quoted password is configured")
     if real_key and wrong_password:
         c.check(wrong_password != env.get(real_key),
                 f"supplicant wrongpass: password differs from {wrong_user}'s real password")
